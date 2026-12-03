@@ -33,8 +33,9 @@ DEFAULT_CONFIG = {
     "compute_type": "int8",      # cuda 时可用 "float16"
     "cpu_threads": 0,            # 0 = 自动
     "language": "auto",          # auto / en / ja / ko
-    "translator": "google",      # google（免费，无需密钥） / claude（需 ANTHROPIC_API_KEY）
-    "claude_model": "claude-haiku-5-5",
+    "translator": "google",      # google（免费，可能被限流） / claude（需 API Key）
+    "claude_model": "claude-opus-5-5",   # 右键菜单可改为 Haiku 5.5（更快）/ Sonnet 5.5
+    "anthropic_api_key": "",     # 可在右键菜单里填写；config.json 不会上传到 GitHub
     "translate_partial": True,   # 说话过程中也先给出临时翻译
     "show_original": True,
     "font_size": 24,
@@ -169,19 +170,42 @@ class LoopbackCapture:
 
 
 # ---------------------------------------------------------------- 翻译
+class RateLimited(Exception):
+    pass
+
+
+CLAUDE_MODELS = {
+    "claude-haiku-5-5": "Claude Haiku 5.5（最快、最便宜）",
+    "claude-sonnet-5-5": "Claude Sonnet 5.5（更通顺）",
+    "claude-opus-5-5": "Claude Opus 5.5（最准）",
+}
+# 这些模型支持服务端拒答兜底（server-side fallbacks）
+FALLBACK_MODELS = ("claude-opus-5-5", "claude-sonnet-5-5")
+
+
 class Translator(threading.Thread):
+    GOOGLE_PARTIAL_GAP = 3.0   # Google：临时翻译至少间隔 3 秒，避免被限流
+    CLAUDE_PARTIAL_GAP = 1.2
+
     def __init__(self, cfg, ui_q):
         super().__init__(daemon=True)
         self.cfg = cfg
         self.ui_q = ui_q
         self.final_q = queue.Queue()
+        self.pending = deque(maxlen=3)  # 限流期间等待翻译的整句（只留最近 3 句）
         self.partial = None  # (text, lang)，只保留最新一条
         self.partial_lock = threading.Lock()
-        self.last_partial_time = 0
+        self.last_request = 0.0
         self.context = deque(maxlen=4)
         self.running = True
         self._claude = None
+        self._claude_key = None
+        self.google_backoff = 0.0
+        self.google_blocked_until = 0.0
+        self.claude_blocked_until = 0.0
+        self._notice = ""
 
+    # ---------- 对外接口
     def add_final(self, line_id, text, lang):
         self.final_q.put((line_id, text, lang))
 
@@ -189,16 +213,47 @@ class Translator(threading.Thread):
         with self.partial_lock:
             self.partial = (text, lang) if text else None
 
-    def translate(self, text, lang):
-        engine = self.cfg.get("translator", "google")
-        if engine == "claude" and os.environ.get("ANTHROPIC_API_KEY"):
-            return self._translate_claude(text, lang)
+    def notice(self, text):
+        if text != self._notice:
+            self._notice = text
+            self.ui_q.put(("notice", text))
+
+    # ---------- 选择引擎
+    def api_key(self):
+        return (self.cfg.get("anthropic_api_key") or "").strip() or os.environ.get("ANTHROPIC_API_KEY", "")
+
+    def engine(self):
+        """本次实际使用的引擎：claude / google。"""
+        if self.cfg.get("translator") == "claude":
+            if not self.api_key():
+                self.notice("已选 Claude 但还没填 API Key，暂用 Google 翻译（右键 → 设置 Claude API Key）")
+                return "google"
+            if time.time() >= self.claude_blocked_until:
+                return "claude"
+        return "google"
+
+    def blocked_for(self, engine):
+        until = self.google_blocked_until if engine == "google" else self.claude_blocked_until
+        return max(0.0, until - time.time())
+
+    def translate(self, text, lang, engine=None):
+        engine = engine or self.engine()
+        self.last_request = time.time()
+        if engine == "claude":
+            try:
+                return self._translate_claude(text, lang)
+            except Exception as e:  # Key 无效、限流、网络错误：这一句改用 Google
+                log_error(f"Claude 翻译失败，改用 Google: {e!r}")
         return self._translate_google(text, lang)
 
+    # ---------- Google
     def _translate_google(self, text, lang):
+        import urllib.error
         import urllib.parse
         import urllib.request
 
+        if self.blocked_for("google"):
+            raise RateLimited("google")
         src = lang if lang in ALLOWED_LANGS else "auto"
         data = urllib.parse.urlencode({"client": "gtx", "sl": src, "tl": "zh-CN", "dt": "t", "q": text})
         req = urllib.request.Request(
@@ -207,23 +262,38 @@ class Translator(threading.Thread):
             headers={"User-Agent": "Mozilla/5.0",
                      "Content-Type": "application/x-www-form-urlencoded;charset=utf-8"},
         )
-        with urllib.request.urlopen(req, timeout=8) as r:
-            result = json.loads(r.read().decode("utf-8"))
+        try:
+            with urllib.request.urlopen(req, timeout=8) as r:
+                result = json.loads(r.read().decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            if e.code == 429:
+                # 被限流：暂停一段时间（30 秒起，每次翻倍，最多 5 分钟）
+                self.google_backoff = min(300.0, max(30.0, self.google_backoff * 2))
+                self.google_blocked_until = time.time() + self.google_backoff
+                log_error(f"Google 翻译限流，暂停 {self.google_backoff:.0f} 秒")
+                raise RateLimited("google")
+            raise
+        self.google_backoff = 0.0
         return "".join(part[0] for part in (result[0] or []) if part and part[0])
 
+    # ---------- Claude
     def _translate_claude(self, text, lang):
-        if self._claude is None:
-            import anthropic
+        import anthropic
 
-            self._claude = anthropic.Anthropic()
+        key = self.api_key()
+        if self._claude is None or key != self._claude_key:
+            self._claude = anthropic.Anthropic(api_key=key, max_retries=1, timeout=20.0)
+            self._claude_key = key
+        model = self.cfg.get("claude_model", "claude-opus-5-5")
         ctx = "\n".join(self.context)
         prompt = (
             (f"前文（仅供参考，不要翻译）：\n{ctx}\n\n" if ctx else "")
             + f"需要翻译的字幕（{LANG_NAMES.get(lang, '外语')}）：\n{text}"
         )
-        resp = self._claude.messages.create(
-            model=self.cfg.get("claude_model", "claude-haiku-5-5"),
-            max_tokens=400,
+        params = dict(
+            model=model,
+            max_tokens=2000,
+            output_config={"effort": "low"},  # 字幕翻译不需要深度思考，低 effort 出字更快
             system=(
                 "你是视频/直播的实时字幕翻译。把用户给出的字幕翻译成自然、口语化的简体中文。"
                 "语音识别结果可能有错字或不完整，请按最合理的意思翻译。"
@@ -231,36 +301,80 @@ class Translator(threading.Thread):
             ),
             messages=[{"role": "user", "content": prompt}],
         )
+        try:
+            if model in FALLBACK_MODELS:
+                resp = self._claude.beta.messages.create(
+                    betas=["server-side-fallback-2026-07-01"], fallbacks="default", **params)
+            else:
+                resp = self._claude.messages.create(**params)
+        except anthropic.AuthenticationError:
+            self.claude_blocked_until = time.time() + 60
+            self.notice("Claude API Key 无效，暂用 Google 翻译（右键 → 设置 Claude API Key）")
+            raise
+        except anthropic.PermissionDeniedError:
+            self.claude_blocked_until = time.time() + 60
+            self.notice("这个 API Key 没有权限使用所选模型，暂用 Google 翻译")
+            raise
+        except anthropic.RateLimitError as e:
+            wait = float(e.response.headers.get("retry-after") or 20)
+            self.claude_blocked_until = time.time() + wait
+            self.notice(f"Claude 请求过快或额度不足，{wait:.0f} 秒内暂用 Google 翻译")
+            raise
+        if resp.stop_reason == "refusal":
+            return self._translate_google(text, lang)
+        self.notice("")
         return "".join(b.text for b in resp.content if b.type == "text").strip()
 
+    # ---------- 主循环
     def run(self):
         while self.running:
             try:
-                line_id, text, lang = self.final_q.get(timeout=0.15)
+                self.pending.append(self.final_q.get(timeout=0.15))
+                while True:
+                    self.pending.append(self.final_q.get_nowait())
             except queue.Empty:
+                pass
+
+            if not self.pending:
                 self._maybe_partial()
                 continue
+
+            engine = self.engine()
+            left = self.blocked_for("google") if engine == "google" else 0
+            if left:
+                self.notice(f"Google 翻译被限流，约 {left:.0f} 秒后自动恢复并补上译文"
+                            "（换成 Claude 可避免：右键 → 翻译引擎）")
+                continue
+            line_id, text, lang = self.pending[0]
             try:
-                zh = self.translate(text, lang)
+                zh = self.translate(text, lang, engine)
+            except RateLimited:
+                continue  # 句子留在 pending 里，恢复后再翻
             except Exception as e:
                 log_error(f"翻译失败: {e!r}")
-                zh = "（翻译失败）"
+                zh = "（翻译失败：网络异常）"
+            self.pending.popleft()
+            if engine == "google" and self.cfg.get("translator") != "claude":
+                self.notice("")
             self.context.append(text)
             self.ui_q.put(("translated", line_id, zh))
 
     def _maybe_partial(self):
         if not self.cfg.get("translate_partial", True):
             return
-        if time.time() - self.last_partial_time < 1.2:
+        engine = self.engine()
+        if engine == "google" and self.blocked_for("google"):
+            return
+        gap = self.GOOGLE_PARTIAL_GAP if engine == "google" else self.CLAUDE_PARTIAL_GAP
+        if time.time() - self.last_request < gap:
             return
         with self.partial_lock:
             item, self.partial = self.partial, None
         if not item:
             return
-        self.last_partial_time = time.time()
         text, lang = item
         try:
-            zh = self.translate(text, lang)
+            zh = self.translate(text, lang, engine)
             self.ui_q.put(("partial_zh", text, zh))
         except Exception as e:
             log_error(f"临时翻译失败: {e!r}")
@@ -459,6 +573,7 @@ class Overlay:
         self.partial = ""
         self.partial_zh = ("", "")
         self.status = "启动中…"
+        self.notice = ""  # 翻译服务的提示（限流、缺少 API Key 等），问题解决前一直显示
 
         self.root = tk.Tk()
         self.root.title("实时字幕翻译")
@@ -500,11 +615,18 @@ class Overlay:
 
         self.tr_var = tk.StringVar(value=self.cfg.get("translator", "google"))
         tm = tk.Menu(m, tearoff=0)
-        tm.add_radiobutton(label="Google 翻译（免费）", value="google", variable=self.tr_var,
+        tm.add_radiobutton(label="Google 翻译（免费，可能被限流）", value="google", variable=self.tr_var,
                            command=self._set_translator)
-        tm.add_radiobutton(label="Claude（更通顺，需 API Key）", value="claude", variable=self.tr_var,
+        tm.add_radiobutton(label="Claude（更通顺、更稳定，需 API Key）", value="claude", variable=self.tr_var,
                            command=self._set_translator)
         m.add_cascade(label="翻译引擎", menu=tm)
+
+        self.model_var = tk.StringVar(value=self.cfg.get("claude_model", "claude-opus-5-5"))
+        cm = tk.Menu(m, tearoff=0)
+        for mid, label in CLAUDE_MODELS.items():
+            cm.add_radiobutton(label=label, value=mid, variable=self.model_var, command=self._set_model)
+        m.add_cascade(label="Claude 模型", menu=cm)
+        m.add_command(label="设置 Claude API Key…", command=self._set_key)
 
         self.orig_var = tk.BooleanVar(value=self.cfg.get("show_original", True))
         m.add_checkbutton(label="显示原文", variable=self.orig_var, command=self._toggle_orig)
@@ -529,11 +651,40 @@ class Overlay:
 
     def _set_translator(self):
         v = self.tr_var.get()
-        if v == "claude" and not os.environ.get("ANTHROPIC_API_KEY"):
-            self.status = "未设置 ANTHROPIC_API_KEY 环境变量，仍使用 Google 翻译"
-            self.render()
         self.cfg["translator"] = v
         save_config(self.cfg)
+        if v == "claude" and not self.engine.translator.api_key():
+            self._set_key()
+        elif v == "google":
+            self.engine.translator.notice("")
+
+    def _set_model(self):
+        self.cfg["claude_model"] = self.model_var.get()
+        save_config(self.cfg)
+
+    def _set_key(self):
+        from tkinter import simpledialog
+
+        self.root.attributes("-topmost", False)  # 让输入框显示在字幕窗口上面
+        try:
+            key = simpledialog.askstring(
+                "Claude API Key",
+                "粘贴你的 Anthropic API Key（sk-ant-…）。\n"
+                "在 console.anthropic.com → API Keys 创建。\n"
+                "Key 只保存在本机的 config.json 里。留空则清除。",
+                parent=self.root, show="*")
+        finally:
+            self.root.attributes("-topmost", True)
+        if key is None:  # 点了取消
+            return
+        self.cfg["anthropic_api_key"] = key.strip()
+        if key.strip():
+            self.cfg["translator"] = "claude"
+            self.tr_var.set("claude")
+        save_config(self.cfg)
+        tr = self.engine.translator
+        tr.claude_blocked_until = 0.0
+        tr.notice("")
 
     def _toggle_orig(self):
         self.cfg["show_original"] = self.orig_var.get()
@@ -610,6 +761,8 @@ class Overlay:
                     self.partial = msg[1]
                     if msg[1]:
                         self.status = ""
+                elif kind == "notice":
+                    self.notice = msg[1]
                 elif kind == "partial_zh":
                     self.partial_zh = (msg[1], msg[2])
                 changed = True
@@ -646,6 +799,8 @@ class Overlay:
             if pz:
                 add(pz, zh_font, "#e0c070")
 
+        if self.notice:
+            add(self.notice, ("Microsoft YaHei UI", 11), "#ffb347")
         if self.status:
             add(self.status, ("Microsoft YaHei UI", 11), "#7fb0ff")
         if not self.lines and not self.partial and not self.status:

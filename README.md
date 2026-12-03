@@ -22,7 +22,12 @@
 - **固定识别语言**（右键 → 识别语言）会比“自动检测”更准、更快。
 - 换了耳机或音箱后，右键 →「重新连接音频设备」。
 - 静音或音量为 0 时抓不到声音。
-- 想要更通顺的翻译：设置环境变量 `ANTHROPIC_API_KEY`，然后右键 → 翻译引擎 → Claude。
+- 默认的 Google 翻译免费，但请求多了会被**限流**。被限流时字幕上会出现橙色提示，程序会暂停 30 秒到 5 分钟，然后自动补上没翻的句子。
+- 想要更通顺、更稳定的翻译，就用 Claude：
+  1. 去 [console.anthropic.com](https://console.anthropic.com) 创建一个 API Key。
+  2. 右键 →「设置 Claude API Key…」，把 Key 粘贴进去（只保存在本机的 `config.json`）。
+  3. 右键 →「Claude 模型」选一个：Haiku 5.5 最快最便宜，Sonnet 5.5 更通顺，Opus 5.5 最准（默认）。
+  Claude 出错或 Key 无效时，会自动临时改用 Google，并在字幕上提示。
 
 ## 设置（config.json）
 
